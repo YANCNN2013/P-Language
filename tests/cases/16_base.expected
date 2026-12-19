@@ -1,0 +1,14 @@
+0 101 11111111
+10 100 1777
+ff fff deadbeef
+FF BEEF
+73 z 0
+-ff -1000
+||
+5 511 255
+255 255 10
+-5 12345
+1295 0 0
+roundtrip hex: true
+roundtrip bin: true
+roundtrip base36: true

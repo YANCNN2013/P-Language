@@ -1,0 +1,19 @@
+0 = false
+1 = true
+-1 = true
+0.0 = false
+0.5 = true
+NULL = false
+false = false
+true = true
+"" = false
+"0" = true
+" " = true
+[] = false
+[0] = true
+while 遇空值不进门：true
+空串是假 ok
+空列表是假 ok
+not 空串 = true ok
+or 走新规则 ok
+and 也 ok

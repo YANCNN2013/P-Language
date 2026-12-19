@@ -1,0 +1,1 @@
+except 只能接 Exception 和它的子类，'Point' 不是

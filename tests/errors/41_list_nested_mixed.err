@@ -1,0 +1,1 @@
+list 里的元素必须是同一种类型：这个是 str list，list 的元素类型是 int list

@@ -1,0 +1,15 @@
+plausible timestamp: true
+year: true
+month ok: true
+day ok: true
+hour ok: true
+minute ok: true
+second ok: true
+weekday ok: true
+date len: 10
+clock len: 8
+datetime len: 19
+datetime = date + clock: true
+weekday name len >= 2: true
+since >= 0: true
+ticks_per_sec > 0: true

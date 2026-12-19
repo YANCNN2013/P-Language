@@ -1,0 +1,3 @@
+class P {
+    void x;
+}

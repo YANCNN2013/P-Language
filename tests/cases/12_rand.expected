@@ -1,0 +1,10 @@
+3499211612 581869302 3890346734 3586334585 545404204
+reproduce: true
+dice: 6 1 2 3 1 5 1 3 1 2 
+next in range: true
+range clamps: true
+float01: true
+sum after shuffle: 15
+pick in range: true
+time seed differs: true
+distribution ok: true

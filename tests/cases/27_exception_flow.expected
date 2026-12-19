@@ -1,0 +1,20 @@
+  pick 的 finally
+pick(3) = 30
+  pick 的 finally
+接住了：x 不能是 0
+  循环体 i=1
+  循环的 finally i=1
+  循环体之后 i=1
+  循环的 finally i=2
+  循环的 finally i=3
+循环完 i=3
+内层看到：内部
+内层 finally
+外层看到：内部
+外层 finally
+越界：列表下标 10 越界（长度 3）
+  only_finally 的 finally
+only_finally(8) = 8
+no_finally(1) = 2
+接到：外层自己的异常
+活到最后
