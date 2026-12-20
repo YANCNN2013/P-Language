@@ -1,0 +1,21 @@
+# 构建产物（本地编译出来的可执行文件不进仓库）
+*.exe
+*.o
+*.obj
+*.dll
+*.lib
+a.out
+
+# 编译器历史备份
+pcc.c.bak
+pcc.c.before-*
+
+# 运行日志、临时截图脚本与打包文件
+*.log
+shot*.ps1
+shot*.png
+win_*.png
+*.tar.gz
+
+# 临时调试小程序
+dbg*.p

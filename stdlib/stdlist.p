@@ -223,3 +223,25 @@ def bool remove(str list lst, str elem, int64 start = 0){
     }
     return false;
 }
+
+# 对象 list 的删除：比的是"是不是同一个实例"（指针相等）
+def bool remove(object list lst, object elem, int64 start = 0){
+    int64 n = sys.len(lst);
+    int64 i = start;
+    if(i < 0){
+        i = 0;
+    }
+    while(i < n){
+        if(lst[i] == elem){
+            int64 k = i;
+            while(k < n - 1){
+                lst[k] = lst[k + 1];
+                k = k + 1;
+            }
+            sys.cut(lst, n - 1);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}

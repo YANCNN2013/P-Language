@@ -1,0 +1,4 @@
+A 200 {"ua": "P-httpc/1.0", "cookie": "sid=abc; theme=dark", "authorization": "Bearer token123", "x-extra": "hi"}
+B 200 {"ua": "P-httpc/1.0", "cookie": "", "authorization": "", "x-extra": ""}
+C 200 {"ua": "P-httpc/1.0", "cookie": "only=this", "authorization": "", "x-extra": ""}
+D 200 {"ua": "P-httpc/1.0", "cookie": "", "authorization": "", "x-extra": "hi"}

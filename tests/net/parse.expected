@@ -1,0 +1,13 @@
+host=Example.COM
+host2=Example.COM
+trace=abc
+none=[]
+x=1 y=你好
+who=风
+mime=text/css; charset=utf-8 / image/png / application/octet-stream
+status=Not Found Internal Server Error
+decode=a b!c/
+decode_bad=%zz
+html=&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;
+json=a\"b\\c
+is_get=false is_post=true

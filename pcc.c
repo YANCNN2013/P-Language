@@ -3386,6 +3386,71 @@ static const char *RUNTIME =
 "#if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)\n"
 "#define __USE_MINGW_ANSI_STDIO 1\n"
 "#endif\n"
+"/* 网络库（stdlib/net.p）要用到套接字头文件。Windows 上 winsock2.h 必须先于\n"
+"   windows.h，所以这一段放在 GUI 块之前 */\n"
+"#ifdef P_HAS_NET\n"
+"#ifdef _WIN32\n"
+"#define WIN32_LEAN_AND_MEAN\n"
+"#define NOMINMAX\n"
+"#ifndef FD_SETSIZE\n"
+"#define FD_SETSIZE 4096\n"
+"#endif\n"
+"#include <winsock2.h>\n"
+"#include <ws2tcpip.h>\n"
+"typedef SOCKET p_sock;\n"
+"typedef int p_socklen;\n"
+"#define P_INV_SOCK INVALID_SOCKET\n"
+"#else\n"
+"/* -std=c11 会让 glibc 进入严格 ISO 模式，getaddrinfo / addrinfo 被藏起来，\n"
+"   所以这里补上 POSIX 2008 的特性宏（必须在任何系统头文件之前） */\n"
+"#ifndef _POSIX_C_SOURCE\n"
+"#define _POSIX_C_SOURCE 200809L\n"
+"#endif\n"
+"#ifndef _DEFAULT_SOURCE\n"
+"#define _DEFAULT_SOURCE 1\n"
+"#endif\n"
+"#include <unistd.h>\n"
+"#include <fcntl.h>\n"
+"#include <errno.h>\n"
+"#include <sys/types.h>\n"
+"#include <sys/socket.h>\n"
+"#include <sys/select.h>\n"
+"#include <netinet/in.h>\n"
+"#include <netinet/tcp.h>\n"
+"#include <arpa/inet.h>\n"
+"#include <netdb.h>\n"
+"typedef int p_sock;\n"
+"typedef socklen_t p_socklen;\n"
+"#define P_INV_SOCK (-1)\n"
+"#endif\n"
+"/* select 事件循环的暂存区：stdlib/net.p 的 poll / poll_at 读写它 */\n"
+"static long long p_sel_fd[FD_SETSIZE];\n"
+"static long long p_sel_n;\n"
+"/* http.p 要在同一个函数里同时发明文和 TLS。程序 import 了 tls 就是用真实现，\n"
+"   没 import 就是永远返回 -1 的桩，这样明文服务器不必链接 OpenSSL */\n"
+"#ifdef P_HAS_TLS\n"
+"#define P_TLS_SEND(ssl, data, len) p_tls_send_impl((SSL *)(ssl), (data), (len))\n"
+"#define P_TLS_RECV(ssl, buf, len)  p_tls_recv_impl((SSL *)(ssl), (buf), (len))\n"
+"#else\n"
+"static long long p_tls_io_stub(long long s, const char *b, long long n) { (void)s; (void)b; (void)n; return -1; }\n"
+"#define P_TLS_SEND(ssl, data, len) p_tls_io_stub((ssl), (data), (len))\n"
+"#define P_TLS_RECV(ssl, buf, len)  p_tls_io_stub((ssl), (buf), (len))\n"
+"#endif\n"
+"#endif\n"
+"/* GUI 库（stdlib/gui.p）要用到系统头文件。只在 import 了 gui 的程序里打开，\n"
+"   否则普通程序会被迫依赖 X11 的开发包 */\n"
+"#ifdef P_HAS_GUI\n"
+"#ifdef _WIN32\n"
+"#define WIN32_LEAN_AND_MEAN\n"
+"#define NOMINMAX\n"
+"#include <windows.h>\n"
+"#else\n"
+"#include <X11/Xlib.h>\n"
+"#include <X11/Xutil.h>\n"
+"#include <X11/keysym.h>\n"
+"#include <X11/Xft/Xft.h>\n"
+"#endif\n"
+"#endif\n"
 "#include <stdio.h>\n"
 "#include <stdlib.h>\n"
 "#include <string.h>\n"
@@ -3408,6 +3473,158 @@ static const char *RUNTIME =
 "#define P_MKDIR(p)  mkdir((p), 0777)\n"
 "#endif\n"
 "\n"
+    "/* TLS 客户端（stdlib/tls.p）跑在 OpenSSL 上。只在 import 了 tls / httpc 的\n"
+    "   程序里打开，其他程序不必装 libssl-dev */\n"
+    "#ifdef P_HAS_TLS\n"
+    "#include <openssl/ssl.h>\n"
+    "#include <openssl/err.h>\n"
+    "#include <openssl/x509v3.h>\n"
+    "static SSL_CTX *p_tls_ctx;\n"
+    "static char p_tls_err[512];\n"
+    "static char p_tls_ca[512];\n"
+    "static int p_tls_verify = 1;\n"
+    "static int p_tls_loaded_ca;\n"
+    "/* 找得到就打勾：文件和目录都可能，load_verify_locations 自己会判断 */\n"
+    "static int p_tls_try_ca(SSL_CTX *ctx, const char *path) {\n"
+    "    if (!path || !path[0]) return 0;\n"
+    "    return SSL_CTX_load_verify_locations(ctx, path, NULL) == 1;\n"
+    "}\n"
+    "static SSL_CTX *p_tls_ctx_get(void) {\n"
+    "    /* OpenSSL 在 Windows 上不读系统证书库，msys2 的证书在 usr/ssl 下，\n"
+    "       所以除了环境变量还要挨个试几个常见位置 */\n"
+    "    static const char *cands[] = {\n"
+    "#ifdef _WIN32\n"
+    "        \"C:\\\\msys64\\\\usr\\\\ssl\\\\certs\\\\ca-bundle.crt\",\n"
+    "        \"D:\\\\msys64\\\\usr\\\\ssl\\\\certs\\\\ca-bundle.crt\",\n"
+    "        \"C:\\\\Program Files\\\\Git\\\\usr\\\\ssl\\\\certs\\\\ca-bundle.crt\",\n"
+    "        \"C:\\\\Program Files\\\\Git\\\\mingw64\\\\etc\\\\ssl\\\\certs\\\\ca-bundle.crt\",\n"
+    "#else\n"
+    "        \"/etc/ssl/certs/ca-certificates.crt\",\n"
+    "        \"/etc/pki/tls/certs/ca-bundle.crt\",\n"
+    "        \"/etc/ssl/cert.pem\",\n"
+    "        \"/usr/local/etc/openssl/cert.pem\",\n"
+    "#endif\n"
+    "        NULL\n"
+    "    };\n"
+    "    int i;\n"
+    "    if (p_tls_ctx) return p_tls_ctx;\n"
+    "    p_tls_ctx = SSL_CTX_new(TLS_client_method());\n"
+    "    if (!p_tls_ctx) {\n"
+    "        snprintf(p_tls_err, sizeof(p_tls_err), \"SSL_CTX_new 失败\");\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    SSL_CTX_set_min_proto_version(p_tls_ctx, TLS1_2_VERSION);\n"
+    "    SSL_CTX_set_verify(p_tls_ctx, p_tls_verify ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);\n"
+    "    /* 显式指定了 CA 就必须能用，用不了直接报错，不悄悄退回系统证书 */\n"
+    "    if (p_tls_ca[0]) {\n"
+    "        if (!p_tls_try_ca(p_tls_ctx, p_tls_ca)) {\n"
+    "            snprintf(p_tls_err, sizeof(p_tls_err), \"CA 文件读不进来：%s\", p_tls_ca);\n"
+    "            SSL_CTX_free(p_tls_ctx);\n"
+    "            p_tls_ctx = NULL;\n"
+    "            return NULL;\n"
+    "        }\n"
+    "        p_tls_loaded_ca = 1;\n"
+    "    }\n"
+    "    if (!p_tls_loaded_ca) p_tls_loaded_ca = p_tls_try_ca(p_tls_ctx, getenv(\"SSL_CERT_FILE\"));\n"
+    "    if (!p_tls_loaded_ca) p_tls_loaded_ca = p_tls_try_ca(p_tls_ctx, getenv(\"CURL_CA_BUNDLE\"));\n"
+    "    if (!p_tls_loaded_ca) SSL_CTX_set_default_verify_paths(p_tls_ctx);\n"
+    "    for (i = 0; !p_tls_loaded_ca && cands[i]; i++)\n"
+    "        p_tls_loaded_ca = p_tls_try_ca(p_tls_ctx, cands[i]);\n"
+    "    return p_tls_ctx;\n"
+    "}\n"
+    "/* ---- 服务端：造上下文、接一个连接 ----\n"
+    "   证书和私钥都是 PEM 文件路径；上下文可以长期复用，一个站点造一个就够了 */\n"
+    "static char p_tls_srv_err[512];\n"
+    "static SSL_CTX *p_tls_srv_new(const char *cert, const char *key) {\n"
+    "    SSL_CTX *c;\n"
+    "    p_tls_srv_err[0] = 0;\n"
+    "    if (!cert || !cert[0]) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"证书路径是空的\");\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    if (!key || !key[0]) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"私钥路径是空的\");\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    c = SSL_CTX_new(TLS_server_method());\n"
+    "    if (!c) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"SSL_CTX_new(TLS_server_method) 失败\");\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);\n"
+    "    if (SSL_CTX_use_certificate_chain_file(c, cert) != 1) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"证书读不进来：%s\", cert);\n"
+    "        SSL_CTX_free(c);\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    if (SSL_CTX_use_PrivateKey_file(c, key, SSL_FILETYPE_PEM) != 1) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"私钥读不进来：%s\", key);\n"
+    "        SSL_CTX_free(c);\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    if (SSL_CTX_check_private_key(c) != 1) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"私钥和证书不配对\");\n"
+    "        SSL_CTX_free(c);\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    ERR_clear_error();\n"
+    "    return c;\n"
+    "}\n"
+    "static void p_tls_srv_free(SSL_CTX *c) {\n"
+    "    if (c) SSL_CTX_free(c);\n"
+    "}\n"
+    "/* 接一个已经 accept 出来的明文 socket，握手成功后返回 SSL* 会话 */\n"
+    "static SSL *p_tls_srv_accept(SSL_CTX *c, long long fd) {\n"
+    "    SSL *s;\n"
+    "    int r;\n"
+    "    p_tls_srv_err[0] = 0;\n"
+    "    if (!c) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"TLS 上下文是空的\");\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    s = SSL_new(c);\n"
+    "    if (!s) {\n"
+    "        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"SSL_new 失败\");\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    SSL_set_fd(s, (int)fd);\n"
+    "    r = SSL_accept(s);\n"
+    "    if (r != 1) {\n"
+    "        unsigned long e = ERR_get_error();\n"
+    "        if (e) {\n"
+    "            ERR_error_string_n(e, p_tls_srv_err, sizeof(p_tls_srv_err));\n"
+    "        } else {\n"
+    "            snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), \"握手中断（SSL_error=%d）\",\n"
+    "                     SSL_get_error(s, r));\n"
+    "        }\n"
+    "        SSL_free(s);\n"
+    "        return NULL;\n"
+    "    }\n"
+    "    ERR_clear_error();\n"
+    "    return s;\n"
+    "}\n"
+    "/* http.p 里的收发口：明文和 TLS 走同一个 P 函数，靠这两个转 */\n"
+    "static long long p_tls_send_impl(SSL *s, const char *data, long long n) {\n"
+    "    const char *p;\n"
+    "    size_t total, sent = 0;\n"
+    "    if (!s || n <= 0) return 0;\n"
+    "    p = data ? data : \"\";\n"
+    "    total = (size_t)n;\n"
+    "    while (sent < total) {\n"
+    "        int k = SSL_write(s, p + sent, (int)(total - sent));\n"
+    "        if (k <= 0) return (sent > 0) ? (long long)sent : -1;\n"
+    "        sent += (size_t)k;\n"
+    "    }\n"
+    "    return (long long)sent;\n"
+    "}\n"
+    "static long long p_tls_recv_impl(SSL *s, char *buf, long long n) {\n"
+    "    int k;\n"
+    "    if (!s || n <= 0) return 0;\n"
+    "    k = SSL_read(s, buf, (int)n);\n"
+    "    if (k <= 0) return 0;\n"
+    "    return (long long)k;\n"
+    "}\n"
+    "#endif\n"
 "/* 控制台编码：Windows 默认是 GBK(936)，源码里的 UTF-8 字节会被按 GBK 解释成乱码。\n"
 " * 这里进来切 65001、退出还原，把影响限制在本进程运行期间。 */\n"
 "#ifdef _WIN32\n"
@@ -5732,6 +5949,37 @@ static void emit_pending_finally(StrBuf *out, int for_break) {
     }
 }
 
+/* if / elif / else 链。注意 else 后面若又是一个 if（写成了 else if），
+   它的 Statement 是 S_IF、nstmts 为 0，不能当块来展开，必须递归 */
+static void gen_if_chain(Stmt *s, StrBuf *out) {
+    int i;
+    for (i = 0; i < s->nbranch; i++) {
+        if (i > 0) ind(out);
+        sb_puts(out, i == 0 ? "if (" : "else if (");
+        gen_cond(s->conds[i], out);
+        sb_puts(out, ") {\n");
+        g_indent++;
+        gen_body(s->bodies[i], out);
+        g_indent--;
+        ind(out);
+        sb_puts(out, "}\n");
+    }
+    if (s->els) {
+        ind(out);
+        if (s->els->kind == S_IF) {
+            sb_puts(out, "else ");
+            gen_if_chain(s->els, out);
+        } else {
+            sb_puts(out, "else {\n");
+            g_indent++;
+            gen_body(s->els, out);
+            g_indent--;
+            ind(out);
+            sb_puts(out, "}\n");
+        }
+    }
+}
+
 static void gen_stmt(Stmt *s, StrBuf *out) {
     g_cur_line = s->line;
     switch (s->kind) {
@@ -5915,27 +6163,8 @@ static void gen_stmt(Stmt *s, StrBuf *out) {
     }
 
     case S_IF: {
-        int i;
-        for (i = 0; i < s->nbranch; i++) {
-            ind(out);
-            sb_puts(out, i == 0 ? "if (" : "else if (");
-            gen_cond(s->conds[i], out);
-            sb_puts(out, ") {\n");
-            g_indent++;
-            gen_body(s->bodies[i], out);
-            g_indent--;
-            ind(out);
-            sb_puts(out, "}\n");
-        }
-        if (s->els) {
-            ind(out);
-            sb_puts(out, "else {\n");
-            g_indent++;
-            gen_body(s->els, out);
-            g_indent--;
-            ind(out);
-            sb_puts(out, "}\n");
-        }
+        ind(out);
+        gen_if_chain(s, out);
         return;
     }
 
@@ -6643,7 +6872,41 @@ static void dump_syms_to(const char *path, FILE *fo) {
     }
 }
 
+/* 程序里有没有 import 过网络库（net / http）。有的话要带套接字头文件，
+   Windows 上还要多挂 ws2_32 */
+static int has_net_module(void) {
+    Module *m;
+    for (m = g_modules; m; m = m->next) {
+        if (strncmp(m->name, "net", 3) == 0) return 1;
+        if (strncmp(m->name, "http", 4) == 0) return 1;
+        if (strncmp(m->name, "tls", 3) == 0) return 1;
+        if (strncmp(m->name, "websocket", 9) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 程序里有没有 import 过 TLS（tls / httpc）。有的话要带 OpenSSL 的头，
+   链接时多挂 libssl、libcrypto */
+static int has_tls_module(void) {
+    Module *m;
+    for (m = g_modules; m; m = m->next) {
+        if (strncmp(m->name, "tls", 3) == 0) return 1;
+        if (strncmp(m->name, "httpc", 5) == 0) return 1;
+    }
+    return 0;
+}
+
 /* 把整棵 AST 编译成一份完整的 C 源文件（对外接口，见 pcc.h） */
+/* 程序里有没有 import 过 GUI 库（模块名 gui 或 gui_ 开头）。
+   有的话生成的 C 要带上系统的窗口头文件，链接时还要多挂几个库 */
+static int has_gui_module(void) {
+    Module *m;
+    for (m = g_modules; m; m = m->next) {
+        if (strncmp(m->name, "gui", 3) == 0) return 1;
+    }
+    return 0;
+}
+
 char *p_compile(const char *src, const char *filename) {
     Stmt *prog;
     StrBuf out;
@@ -6708,6 +6971,9 @@ char *p_compile(const char *src, const char *filename) {
     }
 
     sb_init(&out);
+    if (has_gui_module()) sb_puts(&out, "#define P_HAS_GUI 1\n");
+    if (has_net_module()) sb_puts(&out, "#define P_HAS_NET 1\n");
+    if (has_tls_module()) sb_puts(&out, "#define P_HAS_TLS 1\n");
     sb_puts(&out, RUNTIME);
     sb_puts(&out, "\n/* ===== 类（struct 定义） ===== */\n");
     sb_puts(&out, g_clsdefs.data);
@@ -6871,6 +7137,34 @@ static int build_c(const char *c_code, const char *out_path) {
     argv[argc++] = xpath;
     argv[argc++] = cpath;
     argv[argc++] = (char *)"-lm";
+    /* 用了 GUI 库就补上窗口系统那几个库：Windows 是 gdi32/user32，X11 是 X11/Xft */
+    if (strstr(c_code, "#define P_HAS_GUI 1")) {
+#ifdef _WIN32
+        argv[argc++] = (char *)"-lgdi32";
+        argv[argc++] = (char *)"-luser32";
+#else
+        /* Xft.h 会拉 ft2build.h，而 freetype 的头不在默认搜索路径里 */
+        if (access("/usr/include/freetype2", F_OK) == 0)
+            argv[argc++] = (char *)"-I/usr/include/freetype2";
+        argv[argc++] = (char *)"-lX11";
+        argv[argc++] = (char *)"-lXft";
+        argv[argc++] = (char *)"-lfontconfig";
+#endif
+    }
+    /* 用了网络库就补上套接字库：Windows 是 ws2_32，POSIX 在 libc 里 */
+    if (strstr(c_code, "#define P_HAS_NET 1")) {
+#ifdef _WIN32
+        argv[argc++] = (char *)"-lws2_32";
+#endif
+    }
+    /* 用了 TLS 就挂 OpenSSL；Windows 的 libssl 还要 crypt32 才能验证书 */
+    if (strstr(c_code, "#define P_HAS_TLS 1")) {
+        argv[argc++] = (char *)"-lssl";
+        argv[argc++] = (char *)"-lcrypto";
+#ifdef _WIN32
+        argv[argc++] = (char *)"-lcrypt32";
+#endif
+    }
     argv[argc] = NULL;
 
     st = p_spawn(argv);

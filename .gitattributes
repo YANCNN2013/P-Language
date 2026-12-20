@@ -1,0 +1,11 @@
+# 统一用 LF 存仓库，避免 Windows 上 checkout 出 CRLF 把 sh 脚本和 P 源码搞坏
+* text=auto eol=lf
+*.sh   text eol=lf
+*.p    text eol=lf
+*.c    text eol=lf
+*.h    text eol=lf
+*.md   text eol=lf
+*.expected text eol=lf
+*.err  text eol=lf
+*.ps1  text eol=crlf
+*.bat  text eol=crlf

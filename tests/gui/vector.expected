@@ -1,0 +1,10 @@
+rect len=5
+circle len=82
+circle first=true true
+rotate ok=true
+scale p0=20,0
+tick len=5 brk=true
+grad t mid=0.5
+grad t out=0 1
+grad_at mid=127,0,127
+poly len=4

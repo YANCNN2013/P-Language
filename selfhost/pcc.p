@@ -1353,7 +1353,7 @@ def Nd p_def(Par p, str ctor_name){
                     if (konly == 0) { seen_default_pos = 1; }
                 }
                 elif (konly == 0 and seen_default_pos == 1) {
-                    pdie(p, "参数 '" + pn.text + "' 没有默认值，但它前面已经有带默认值的参数了");
+                    pdie(p, "参数 '" + pn.text + "' 没有默认值，但它前面已经有带默认值的参数了（位置参数的默认值只能从右往左连续给；想随便给就放到 '*' 后面）");
                 }
                 push(s, prm);
                 nparams = nparams + 1;
@@ -1437,6 +1437,8 @@ def Nd p_class(Par p){
 
 def Nd p_try(Par p){
     Nd s = nd("S_TRY");
+    int64 ncatch = 0;
+    int64 nfin = 0;
     padv(p);
     Nd body = nd("S_TRYBODY");
     push(body, p_block(p));
@@ -1455,6 +1457,7 @@ def Nd p_try(Par p){
         Nd ex = nd2("S_EXCEPT", ty, var);
         push(ex, p_block(p));
         push(s, ex);
+        ncatch = ncatch + 1;
     }
 
     if (pcheck(p, T_KW_FINALLY)) {
@@ -1462,6 +1465,10 @@ def Nd p_try(Par p){
         Nd fin = nd("S_FINALLY");
         push(fin, p_block(p));
         push(s, fin);
+        nfin = 1;
+    }
+    if (ncatch == 0 and nfin == 0) {
+        pdie(p, "try 后面至少要有一个 except 或 finally");
     }
     return s;
 }
@@ -1543,6 +1550,14 @@ def void runc_operand(Par p, Nd s, int64 section){
             }
             name = padv(p).text;
             val = nd1("E_IDENT", name);
+        }
+        int64 prefix = 0;
+        if (ss.len(constr) > 0) { prefix = ss.ord(constr, 0); }
+        if (section == 1 and prefix != 61 and prefix != 43) {
+            pdie(p, "RunC 第一段是输出，约束串要用 \"=...\" 或 \"+...\" 开头，实际写的是 \"" + constr + "\"");
+        }
+        if (section == 2 and (prefix == 61 or prefix == 43)) {
+            pdie(p, "RunC 第二段是输入，" + constr + " 这种写回约束只能放第一段");
         }
         Nd op = nd2("S_OP", constr, name);
         op.n = section;
@@ -2548,7 +2563,31 @@ def Nd build_tables(str src, str path, Mod main_out){
     collect_main_defs(mm, prog);
     load_imports_of(mm, prog);
     resolve_parents();
+    check_name_clashes();
     return prog;
+}
+
+# 类名和函数名撞了：调用点会说不清，直接报错（和 pcc 同一条规则）
+def void check_name_clashes(){
+    Cls c = g_cls;
+    while (c != NULL) {
+        Mod m = g_mods;
+        while (m != NULL) {
+            int64 i = 0;
+            while (i < sy.len(m.funcs)) {
+                Fn f = m.funcs[i];
+                if (f.name == c.name) {
+                    str mp = m.path;
+                    if (mp == "") { mp = "模块"; }
+                    g_file = c.path;
+                    ade(c.line, "类 '" + c.name + "' 和函数 '" + f.name + "' 重名了（" + mp + " 里定义了同名函数）");
+                }
+                i = i + 1;
+            }
+            m = m.next;
+        }
+        c = c.next;
+    }
 }
 
 # ---------------- 打印 ----------------
@@ -4683,6 +4722,51 @@ def str c_zero_ret(){
     return ty_zero(g_cur_ret);
 }
 
+# if / elif / else 链。再注意 else 后面如果又是个 if（写成了 else if），
+# 那个节点是 S_IF、不是块，不能当块展开，必须递归
+def void gen_if(Nd s, Buf out){
+    bool first = true;
+    Nd cur = NULL;
+    int64 i = 0;
+    while (i < sl.len(s.kids)) {
+        Nd k = s.kids[i];
+        if (k.kind == "S_COND") {
+            cur = k.kids[0];
+        }
+        elif (k.kind == "S_ELSE") {
+            b_ind(out);
+            Nd e = k.kids[0];
+            if (e.kind == "S_IF") {
+                badd(out, "else ");
+                gen_if(e, out);
+            }
+            else {
+                badd(out, "else {\n");
+                g_indent = g_indent + 1;
+                gen_body(e, out);
+                g_indent = g_indent - 1;
+                b_ind(out);
+                badd(out, "}\n");
+            }
+        }
+        else {
+            if (first == false) { b_ind(out); }
+            if (first == true) { badd(out, "if ("); }
+            else { badd(out, "else if ("); }
+            gen_cond(cur, out);
+            badd(out, ") {\n");
+            g_indent = g_indent + 1;
+            gen_body(k, out);
+            g_indent = g_indent - 1;
+            b_ind(out);
+            badd(out, "}\n");
+            first = false;
+        }
+        i = i + 1;
+    }
+    return NULL;
+}
+
 def void gen_stmt(Nd s, Buf out){
     g_cur_line = s.line;
 
@@ -4855,40 +4939,8 @@ def void gen_stmt(Nd s, Buf out){
         return;
     }
     if (s.kind == "S_IF") {
-        # 语法树里的形状：S_COND(条件) 后面紧跟一个语句块，elif 再接一对，
-        # 最后可能有一个 S_ELSE(语句块)。所以条件要"攒着"，遇到块才发一个分支。
-        bool first = true;
-        Nd cur = NULL;
-        int64 i = 0;
-        while (i < sl.len(s.kids)) {
-            Nd k = s.kids[i];
-            if (k.kind == "S_COND") {
-                cur = k.kids[0];
-            }
-            elif (k.kind == "S_ELSE") {
-                b_ind(out);
-                badd(out, "else {\n");
-                g_indent = g_indent + 1;
-                gen_body(k.kids[0], out);
-                g_indent = g_indent - 1;
-                b_ind(out);
-                badd(out, "}\n");
-            }
-            else {
-                b_ind(out);
-                if (first == true) { badd(out, "if ("); }
-                else { badd(out, "else if ("); }
-                gen_cond(cur, out);
-                badd(out, ") {\n");
-                g_indent = g_indent + 1;
-                gen_body(k, out);
-                g_indent = g_indent - 1;
-                b_ind(out);
-                badd(out, "}\n");
-                first = false;
-            }
-            i = i + 1;
-        }
+        b_ind(out);
+        gen_if(s, out);
         return;
     }
     if (s.kind == "S_WHILE") {
@@ -5567,6 +5619,9 @@ def str emit_program(Nd prog, str filename){
     }
 
     Buf o = bufu();
+    if (has_gui_module() == true) { badd(o, "#define P_HAS_GUI 1\n"); }
+    if (has_net_module() == true) { badd(o, "#define P_HAS_NET 1\n"); }
+    if (has_tls_module() == true) { badd(o, "#define P_HAS_TLS 1\n"); }
     badd(o, P_RUNTIME);
     badd(o, "\n/* ===== 类（struct 定义） ===== */\n");
     badd(o, bstr(g_clsdefs));
@@ -5600,10 +5655,125 @@ def str emit_program(Nd prog, str filename){
     return bstr(o);
 }
 
+# 字符串里有没有子串（pcc.c 里用的是 strstr）
+def bool has_txt(str s, str sub){
+    int64 n = ss.len(s);
+    int64 m = ss.len(sub);
+    if (m == 0 or m > n) { return false; }
+    int64 i = 0;
+    while (i + m <= n) {
+        if (ss.sub(s, i, i + m) == sub) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# 程序里有没有 import 过 GUI 库（模块名以 gui 开头）。
+# 有的话生成的 C 要带上系统窗口头文件，链接时还要多挂几个库
+def bool has_gui_module(){
+    Mod m = g_mods;
+    while (m != NULL) {
+        if (ss.len(m.name) >= 3 and ss.sub(m.name, 0, 3) == "gui") { return true; }
+        m = m.next;
+    }
+    return false;
+}
+
+# 程序里有没有 import 过网络库（net / http / websocket）。
+# 有的话生成 C 要带套接字头文件，Windows 上还要多挂 ws2_32
+def bool has_net_module(){
+    Mod m = g_mods;
+    while (m != NULL) {
+        if (ss.len(m.name) >= 3 and ss.sub(m.name, 0, 3) == "net") { return true; }
+        if (ss.len(m.name) >= 4 and ss.sub(m.name, 0, 4) == "http") { return true; }
+        if (ss.len(m.name) >= 3 and ss.sub(m.name, 0, 3) == "tls") { return true; }
+        if (ss.len(m.name) >= 9 and ss.sub(m.name, 0, 9) == "websocket") { return true; }
+        m = m.next;
+    }
+    return false;
+}
+
+# 程序里有没有 import 过 TLS（tls / httpc）。有的话要带 OpenSSL 的头，
+# 链接时多挂 libssl、libcrypto
+def bool has_tls_module(){
+    Mod m = g_mods;
+    while (m != NULL) {
+        if (ss.len(m.name) >= 3 and ss.sub(m.name, 0, 3) == "tls") { return true; }
+        if (ss.len(m.name) >= 5 and ss.sub(m.name, 0, 5) == "httpc") { return true; }
+        m = m.next;
+    }
+    return false;
+}
+
 str P_RUNTIME = """/* ===== P 运行时（pcc 自动生成） ===== */
 /* MinGW 默认走 msvcrt 的 printf，它不认 %llu / %Lg；强制用 mingw 自己的实现 */
 #if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 1
+#endif
+/* 网络库（stdlib/net.p）要用到套接字头文件。Windows 上 winsock2.h 必须先于
+   windows.h，所以这一段放在 GUI 块之前 */
+#ifdef P_HAS_NET
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 4096
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET p_sock;
+typedef int p_socklen;
+#define P_INV_SOCK INVALID_SOCKET
+#else
+/* -std=c11 会让 glibc 进入严格 ISO 模式，getaddrinfo / addrinfo 被藏起来，
+   所以这里补上 POSIX 2008 的特性宏（必须在任何系统头文件之前） */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+typedef int p_sock;
+typedef socklen_t p_socklen;
+#define P_INV_SOCK (-1)
+#endif
+/* select 事件循环的暂存区：stdlib/net.p 的 poll / poll_at 读写它 */
+static long long p_sel_fd[FD_SETSIZE];
+static long long p_sel_n;
+/* http.p 要在同一个函数里同时发明文和 TLS。程序 import 了 tls 就是用真实现，
+   没 import 就是永远返回 -1 的桩，这样明文服务器不必链接 OpenSSL */
+#ifdef P_HAS_TLS
+#define P_TLS_SEND(ssl, data, len) p_tls_send_impl((SSL *)(ssl), (data), (len))
+#define P_TLS_RECV(ssl, buf, len)  p_tls_recv_impl((SSL *)(ssl), (buf), (len))
+#else
+static long long p_tls_io_stub(long long s, const char *b, long long n) { (void)s; (void)b; (void)n; return -1; }
+#define P_TLS_SEND(ssl, data, len) p_tls_io_stub((ssl), (data), (len))
+#define P_TLS_RECV(ssl, buf, len)  p_tls_io_stub((ssl), (buf), (len))
+#endif
+#endif
+/* GUI 库（stdlib/gui.p）要用到系统头文件。只在 import 了 gui 的程序里打开，
+   否则普通程序会被迫依赖 X11 的开发包 */
+#ifdef P_HAS_GUI
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <X11/Xft/Xft.h>
+#endif
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -5627,6 +5797,158 @@ str P_RUNTIME = """/* ===== P 运行时（pcc 自动生成） ===== */
 #define P_MKDIR(p)  mkdir((p), 0777)
 #endif
 
+/* TLS 客户端（stdlib/tls.p）跑在 OpenSSL 上。只在 import 了 tls / httpc 的
+   程序里打开，其他程序不必装 libssl-dev */
+#ifdef P_HAS_TLS
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+static SSL_CTX *p_tls_ctx;
+static char p_tls_err[512];
+static char p_tls_ca[512];
+static int p_tls_verify = 1;
+static int p_tls_loaded_ca;
+/* 找得到就打勾：文件和目录都可能，load_verify_locations 自己会判断 */
+static int p_tls_try_ca(SSL_CTX *ctx, const char *path) {
+    if (!path || !path[0]) return 0;
+    return SSL_CTX_load_verify_locations(ctx, path, NULL) == 1;
+}
+static SSL_CTX *p_tls_ctx_get(void) {
+    /* OpenSSL 在 Windows 上不读系统证书库，msys2 的证书在 usr/ssl 下，
+       所以除了环境变量还要挨个试几个常见位置 */
+    static const char *cands[] = {
+#ifdef _WIN32
+        "C:\\\\msys64\\\\usr\\\\ssl\\\\certs\\\\ca-bundle.crt",
+        "D:\\\\msys64\\\\usr\\\\ssl\\\\certs\\\\ca-bundle.crt",
+        "C:\\\\Program Files\\\\Git\\\\usr\\\\ssl\\\\certs\\\\ca-bundle.crt",
+        "C:\\\\Program Files\\\\Git\\\\mingw64\\\\etc\\\\ssl\\\\certs\\\\ca-bundle.crt",
+#else
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/usr/local/etc/openssl/cert.pem",
+#endif
+        NULL
+    };
+    int i;
+    if (p_tls_ctx) return p_tls_ctx;
+    p_tls_ctx = SSL_CTX_new(TLS_client_method());
+    if (!p_tls_ctx) {
+        snprintf(p_tls_err, sizeof(p_tls_err), "SSL_CTX_new 失败");
+        return NULL;
+    }
+    SSL_CTX_set_min_proto_version(p_tls_ctx, TLS1_2_VERSION);
+    SSL_CTX_set_verify(p_tls_ctx, p_tls_verify ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
+    /* 显式指定了 CA 就必须能用，用不了直接报错，不悄悄退回系统证书 */
+    if (p_tls_ca[0]) {
+        if (!p_tls_try_ca(p_tls_ctx, p_tls_ca)) {
+            snprintf(p_tls_err, sizeof(p_tls_err), "CA 文件读不进来：%s", p_tls_ca);
+            SSL_CTX_free(p_tls_ctx);
+            p_tls_ctx = NULL;
+            return NULL;
+        }
+        p_tls_loaded_ca = 1;
+    }
+    if (!p_tls_loaded_ca) p_tls_loaded_ca = p_tls_try_ca(p_tls_ctx, getenv("SSL_CERT_FILE"));
+    if (!p_tls_loaded_ca) p_tls_loaded_ca = p_tls_try_ca(p_tls_ctx, getenv("CURL_CA_BUNDLE"));
+    if (!p_tls_loaded_ca) SSL_CTX_set_default_verify_paths(p_tls_ctx);
+    for (i = 0; !p_tls_loaded_ca && cands[i]; i++)
+        p_tls_loaded_ca = p_tls_try_ca(p_tls_ctx, cands[i]);
+    return p_tls_ctx;
+}
+/* ---- 服务端：造上下文、接一个连接 ----
+   证书和私钥都是 PEM 文件路径；上下文可以长期复用，一个站点造一个就够了 */
+static char p_tls_srv_err[512];
+static SSL_CTX *p_tls_srv_new(const char *cert, const char *key) {
+    SSL_CTX *c;
+    p_tls_srv_err[0] = 0;
+    if (!cert || !cert[0]) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "证书路径是空的");
+        return NULL;
+    }
+    if (!key || !key[0]) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "私钥路径是空的");
+        return NULL;
+    }
+    c = SSL_CTX_new(TLS_server_method());
+    if (!c) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "SSL_CTX_new(TLS_server_method) 失败");
+        return NULL;
+    }
+    SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+    if (SSL_CTX_use_certificate_chain_file(c, cert) != 1) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "证书读不进来：%s", cert);
+        SSL_CTX_free(c);
+        return NULL;
+    }
+    if (SSL_CTX_use_PrivateKey_file(c, key, SSL_FILETYPE_PEM) != 1) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "私钥读不进来：%s", key);
+        SSL_CTX_free(c);
+        return NULL;
+    }
+    if (SSL_CTX_check_private_key(c) != 1) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "私钥和证书不配对");
+        SSL_CTX_free(c);
+        return NULL;
+    }
+    ERR_clear_error();
+    return c;
+}
+static void p_tls_srv_free(SSL_CTX *c) {
+    if (c) SSL_CTX_free(c);
+}
+/* 接一个已经 accept 出来的明文 socket，握手成功后返回 SSL* 会话 */
+static SSL *p_tls_srv_accept(SSL_CTX *c, long long fd) {
+    SSL *s;
+    int r;
+    p_tls_srv_err[0] = 0;
+    if (!c) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "TLS 上下文是空的");
+        return NULL;
+    }
+    s = SSL_new(c);
+    if (!s) {
+        snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "SSL_new 失败");
+        return NULL;
+    }
+    SSL_set_fd(s, (int)fd);
+    r = SSL_accept(s);
+    if (r != 1) {
+        unsigned long e = ERR_get_error();
+        if (e) {
+            ERR_error_string_n(e, p_tls_srv_err, sizeof(p_tls_srv_err));
+        } else {
+            snprintf(p_tls_srv_err, sizeof(p_tls_srv_err), "握手中断（SSL_error=%d）",
+                     SSL_get_error(s, r));
+        }
+        SSL_free(s);
+        return NULL;
+    }
+    ERR_clear_error();
+    return s;
+}
+/* http.p 里的收发口：明文和 TLS 走同一个 P 函数，靠这两个转 */
+static long long p_tls_send_impl(SSL *s, const char *data, long long n) {
+    const char *p;
+    size_t total, sent = 0;
+    if (!s || n <= 0) return 0;
+    p = data ? data : "";
+    total = (size_t)n;
+    while (sent < total) {
+        int k = SSL_write(s, p + sent, (int)(total - sent));
+        if (k <= 0) return (sent > 0) ? (long long)sent : -1;
+        sent += (size_t)k;
+    }
+    return (long long)sent;
+}
+static long long p_tls_recv_impl(SSL *s, char *buf, long long n) {
+    int k;
+    if (!s || n <= 0) return 0;
+    k = SSL_read(s, buf, (int)n);
+    if (k <= 0) return 0;
+    return (long long)k;
+}
+#endif
 /* 控制台编码：Windows 默认是 GBK(936)，源码里的 UTF-8 字节会被按 GBK 解释成乱码。
  * 这里进来切 65001、退出还原，把影响限制在本进程运行期间。 */
 #ifdef _WIN32
@@ -6555,6 +6877,26 @@ def int64 build_c(str code, str out){
     str flags = sy.getenv("PCC_FLAGS");
     if (flags == "") { flags = "-std=c11 -O2 -w"; }
     str cmd = win_cmd(argv0(cc) + " " + flags + " -o " + shq(xpath) + " " + shq(cpath) + " -lm");
+    # 用了 GUI 库就补上窗口系统那几个库：Windows 是 gdi32/user32，X11 是 X11/Xft
+    if (has_txt(code, "#define P_HAS_GUI 1") == true) {
+        if (on_windows() == true) {
+            cmd = cmd + " -lgdi32 -luser32";
+        }
+        else {
+            # Xft.h 会拉 ft2build.h，而 freetype 的头不在默认搜索路径里
+            if (sf.exists("/usr/include/freetype2") == true) { cmd = cmd + " -I/usr/include/freetype2"; }
+            cmd = cmd + " -lX11 -lXft -lfontconfig";
+        }
+    }
+    # 用了网络库就补上套接字库：Windows 是 ws2_32，POSIX 在 libc 里
+    if (has_txt(code, "#define P_HAS_NET 1") == true) {
+        if (on_windows() == true) { cmd = cmd + " -lws2_32"; }
+    }
+    # 用了 TLS 就挂 OpenSSL；Windows 的 libssl 还要 crypt32 才能验证书
+    if (has_txt(code, "#define P_HAS_TLS 1") == true) {
+        cmd = cmd + " -lssl -lcrypto";
+        if (on_windows() == true) { cmd = cmd + " -lcrypt32"; }
+    }
     int64 st = sys_rc(cmd);
     if (st != 0) {
         io.eprint("pccp: 后端 C 编译器没能编过这段代码（上面是它的输出）");

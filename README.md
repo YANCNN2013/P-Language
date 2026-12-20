@@ -14,7 +14,7 @@ P 同时支持 `class`：字段采用 C 风格的类型前置声明，方法以 
 ```
   main.p ─┐
           ├─ 词法 ─▶ 语法 ─▶ 类型/重载检查 ─▶ C 源码 ─▶ run_c() ─▶ cc ─▶ 进程
- stdlib/  │  ← 14 个 .p，均为可读可改的源码                     │
+ stdlib/  │  ← 15 个 .p，均为可读可改的源码                     │
    sys.p  ┤  仅该模块直接接触 C（内部使用 RunC）   退出码 = main 返回值 ◀┘
  stdio.p  │
    ...    ┘
@@ -61,6 +61,10 @@ gcc -std=c11 -O2 -o pcc.exe pcc.c -lm
 运行不依赖 MSYS2 的 POSIX 层：子进程通过 `_spawnvp` 直接创建，不经过 shell，
 因此 `PCC_CC="C:\Program Files\...\gcc.exe"` 这类含空格的路径不会因引号解析而出错。
 临时文件置于 `%TEMP%`；`P_PATH` 在 Windows 上以分号分隔，在 Linux 上以冒号分隔。
+
+回归测试在 Windows 上同样可跑（用 MSYS2 的 `sh`）：`sh tests/run.sh`。Windows 的 C 运行时
+会把换行写成 `\r\n`，脚本在比对前统一去掉 `\r`，因此与 Linux 的期望文件共用一份；
+需要 X11 的那项会自动跳过，其余结果与 Linux 一致。
 
 ### Windows 平台的中文输出
 
@@ -109,7 +113,7 @@ char *c = p_compile(src, "prog.p");  /* P 源码 -> C 源码（malloc，调用�
 int rc  = run_c(c);                  /* C 源码 -> 编译 -> 运行 -> main 返回值 */
 ```
 
-## 标准库：十四个 P 源文件
+## 标准库：二十个 P 源文件
 
 ### stdlib/stdio.p
 
@@ -203,6 +207,12 @@ def bool remove(str list lst, str elem, int64 start = 0)     # 字符串删除
 | `stdbase` | `to_base` `to_base_u` `to_bin` `to_oct` `to_hex` `to_hex_u` `to_dec` + `from_base` `from_bin` `from_oct` `from_hex` `from_dec` | 纯 P，支持 2..36 进制 |
 | `mem` | `gc_collect` `gc_set_threshold` `is_gc_enabled` `gc_live_bytes` `gc_peak_bytes` `gc_runs` `free_str` `free_list` `free_obj` | 9 个函数，全部通过 `RunC` 调用运行时 |
 | `stdfile` | `read_file` `write_file` `append_file` `read_bytes` `write_bytes` `exists` `size` `remove` `make_dir` `copy_file` | 一次性函数，出错即终止；9 个函数使用 `RunC`，`copy_file` 为纯 P |
+| `net` | `net_start` `net_error` `listen` `accept` `connect` `recv` `send` `set_timeout` `close` `peer` `poll` `poll_at` `poll_ready` `sleep` | POSIX / WinSock 双后端，每个动作一条 `RunC`，其余无 |
+| `tls` | `open` `error` `read` `write` `close` `version` `peer_subject` `set_verify` `ca_file` `ca_loaded` `ctx_new` `ctx_free` `accept` `server_error` | OpenSSL 客户端 + 服务端；每个动作一条 `RunC`，握手与证书校验在 C 里一次做完 |
+| `httpc` | `get` `post` `head` `request` `follow` `hdr` `strip_credentials` `header` `status_text` `save` `parse_url` `resolve` `origin` `url_encode` `url_decode` `query` | 纯 P，跑在 `net` + `tls` 上 |
+| `http` | `request` `listen` `accept` `parse_buf` `complete` `q_recv` `q_send` `response_head` `header` `param` `form` `is_get` `is_post` `respond` `send_html` `send_text` `send_json` `redirect` `not_found` `server_error` `serve_file` `mime_of` `url_decode` `query_get` `html_escape` `json_escape` `http_date` `now` `status_text` | 除 3 个 `RunC`（取日期、`FILE*` 探文件）外全为纯 P |
+| `https` | `open` `wait` `finish` `version` `close` `error` | 纯 P：解析交给 `http`，加密交给 `tls`，只在两边之间搬字节 |
+| `gui` | `open` `close` `alive` `begin` `end` `rect` `rrect` `frame` `line` `circle` `text` `text_w` `pump` `root` `col` `row` `panel` `scroll` `label` `title` `button` `entry` `check` `spacer` `canvas` `layout` `render` `tick` `clicked` `changed` `value_of` `checked_of` `theme_dark` `theme_light` `path` `fill_path` `fill_path_grad` `stroke_path` `pth_rect` `pth_rrect` `pth_circle` `pth_arc` `pth_star` `pth_poly` `pth_rotate` | Win32 / X11 双后端；建窗与水平段填充走 `RunC`，控件树、布局、主题、事件分发、矢量路径与光栅化全为纯 P |
 
 `examples/libs.p` 依次调用了以上各模块的接口。各库细节如下。
 
@@ -489,6 +499,519 @@ if (fs.read_file("empty.txt")) { io.print("有内容"); } else { io.print("空�
 
 十个函数中有九个接触 C（`read_file`、`write_file`、`append_file`、`read_bytes`、`write_bytes`、
 `exists`、`size`、`remove`、`make_dir`），各含一段 `RunC`；仅 `copy_file` 为纯 P 的一行实现。
+
+### stdlib/gui.p —— 图形界面
+
+`gui` 把 P 从纯命令行推进到开窗口。它与其他库同形：一个 `stdlib/gui.p`，可读可改，
+**窗口里的一切（控件树、布局、主题、事件分发）都在这份 P 源码里**，不在编译器里。
+C 只出现在两处：每个系统调用一条 `RunC`，以及编译器里十余行条件头文件与链接开关。
+
+```p
+import stdio as io;
+import gui as g;
+
+G ui = g.open(420, 220, "P GUI 你好");
+int64 root = g.root(ui);
+g.title(ui, root, "你好，P");
+g.label(ui, root, "这是用 P 写的窗口。");
+g.button(ui, root, "close", "关闭");
+
+while (g.alive(ui) == true) {
+    g.tick(ui);
+    if (g.clicked(ui, "close") == true) { g.close(ui); }
+    if (g.alive(ui) == true) {
+        g.begin(ui); g.render(ui); g.end(ui);
+    }
+    g.sleep(12);
+}
+```
+
+#### 双后端与画布
+
+| 项目 | Win32 | X11 |
+|---|---|---|
+| 建窗 | `CreateWindowExA` + 自有窗口类 | `XOpenDisplay` + `XCreateSimpleWindow` |
+| 画布 | `CreateDIBSection`（32bpp） | `XCreateImage` + `XCreatePixmap` + `XftDraw` |
+| 送屏 | `BitBlt` | `XPutImage`（形状）+ `XftDrawStringUtf8`（文字）+ `XCopyArea` |
+| 收消息 | `PeekMessageA`（**不用** `DispatchMessage`，也就没有 `WndProc`） | `XPending` / `XNextEvent` |
+| 链接 | 自动补 `-lgdi32 -luser32` | 自动补 `-lX11 -lXft -lfontconfig` |
+
+像素统一为 `0xAARRGGBB`（内存中 B、G、R、A），两端同排法，一份画布通用。
+`import gui` 的程序才会打开 `P_HAS_GUI` 并补链接库；不 import 的程序不受影响，
+也不会被迫依赖 X11 的开发包。Linux 上需要装开发包（Debian/Ubuntu）：
+`sudo apt install libx11-dev libxft-dev`；Windows 用 MinGW，gdi32/user32 随系统自带。
+
+P 没有函数指针与闭包，写不成 `WndProc` 回调，因此事件由 `pump` 拉取、压进队列，
+再由 `tick` 逐条交给控件树 —— 这也是“保留模式”的由来。
+
+#### 控件树
+
+`open` 返回 `G`，`root` 给一个铺满窗口的根容器，之后用构造函数挂控件：
+
+| 函数 | 控件 | 说明 |
+|---|---|---|
+| `col` / `row` | 纵向 / 横向容器 | 按 `pad` `gap` 排布，`grow` 分剩余空间 |
+| `panel` | 面板 | 有底色与描边，内边距 14 |
+| `scroll` | 滚动区 | 内容超出高度时可用滚轮滚动，超出部分被裁掉 |
+| `label` / `named_label` | 文本 | `named_label` 带名字，之后可 `set_text` 改字 |
+| `title` | 标题 | 用 `fs_title` 字号 |
+| `button` | 按钮 | 悬停/按下有配色变化，`clicked` 判定 |
+| `entry` | 输入框 | 点进去得焦点，可打字、退格、回车提交 |
+| `check` | 复选框 | `checked_of` 读，`set_checked` 写 |
+| `spacer` | 占位 | 固定高度，用来把后面的控件顶下去 |
+| `canvas` | 画布 | 只占位不绘制，交给用户自绘（见“自绘控件”） |
+
+控件属性用一组 `set_*` 修改：`set_size`（固定宽高）、`set_grow`（弹性系数）、
+`set_align`（0 起 / 1 居中 / 2 末尾 / 3 填满，默认 3；给了固定尺寸的那一维不拉伸）、
+`set_pad`、`set_gap`，
+另有 `hide` `show` `enable` `disable`，以及按名字查节点的 `find`。
+
+#### 布局
+
+布局是两遍的盒子模型：`measure` 自下而上算自然尺寸（文本用字体度量），
+`arrange` 自上而下分配位置，剩余空间按 `grow` 比例分给弹性子控件。
+`layout` 每帧都会被 `render` 调一次，因此**改窗口尺寸无需重建控件树**，
+拖边框即重排。
+
+#### 事件与状态
+
+`tick(ui)` 取消息并分发，一帧内可查询：
+
+| 接口 | 含义 |
+|---|---|
+| `clicked(ui, 名字)` | 本帧这个按钮被按下并在同一控件上抬起 |
+| `changed(ui, 名字)` | 本帧这个输入框/复选框的内容变了 |
+| `submitted(ui, 名字)` | 本帧这个输入框收到回车 |
+| `value_of` / `checked_of` | 读文本 / 读勾选 |
+| `set_value` / `set_text` / `set_checked` | 写 |
+
+按下后拖到别处再抬起**不算**点击（`clicked` 为假），与桌面习惯一致。
+`wheel` 事件沿父链找到最近的 `scroll` 容器并滚动。
+
+#### 主题
+
+`theme_dark(ui)` / `theme_light(ui)` 改一组字段：`c_bg` `c_surface` `c_surface2`
+`c_border` `c_text` `c_dim` `c_accent` `c_on_accent`，另有字号 `fs` `fs_title`
+与圆角 `radius`。运行中随时可切，下一帧即生效。
+
+#### 矢量绘制：任意造型
+
+控件树决定“摆在哪”，矢量层决定“长什么样”。路径、变换、填充、描边、渐变全部是
+`stdlib/gui.p` 里的 P 代码，光栅化落到两条水平原语（`span_solid` / `span_grad_a`）
+与既有的 `rect` 上——也就是说，**任意轮廓都不用改 C**。
+
+```p
+Pth p = g.path();
+g.move_to(p, 40, 40);
+g.cubic_to(p, 40, 20, 90, 0, 120, 40);
+g.line_to(p, 40, 40);
+g.close_path(p);
+g.fill_path_grad(ui, p, 40, 0, 40, 90, g.rgb(250, 190, 60), g.rgb(232, 78, 96));
+g.stroke_path(ui, p, 2.0, g.rgb(255, 255, 255));
+```
+
+路径是一串命令：`0` move、`1` line、`2` quad（2 个点）、`3` cubic（3 个点）、`4` close。
+一条路径里可以有多条子路径，扁平化时用哨兵值（1e9）分段，填充与描边都不会跨段连线。
+
+| 分类 | 接口 |
+|---|---|
+| 建路径 | `path` `move_to` `line_to` `quad_to` `cubic_to` `close_path` |
+| 现成形状 | `pth_rect` `pth_rrect`（圆角）`pth_circle` `pth_arc`（扇形）`pth_arc_open`（只走弧）`pth_star` `pth_poly` |
+| 变换 | `pth_shift` `pth_scale` `pth_rotate`（直接改写控制点，不需要矩阵栈） |
+| 填充 | `fill_path` `fill_path_aa` `fill_path_grad` |
+| 描边 | `stroke_path`（每段折线扩成四边形再填） |
+| 辅助 | `pth_flat`（拆成折线）、`cosd` / `sind`（角度制）、`grad_at` / `grad_t`（颜色与投影） |
+
+曲线按 12 段（二次）/ 20 段（三次）拆成折线，再逐扫描线求交点、按奇偶规则填充。
+填充与描边都**遵守 `clip()` 设的矩形裁剪**，所以放进 `scroll` 里也能正确裁掉。
+
+#### 自绘控件：canvas + 自己画
+
+Qt 的自定义控件靠“继承 `QWidget` 并重写 `paintEvent`”，而 P 没有虚函数表
+（见 [继承（单继承）](#继承单继承)），方法按静态类型查找，这条路走不了。
+P 的做法更直接：`canvas` 只占一块矩形、不绘制任何东西，用户在自己的帧循环里
+把这块矩形取出来，用矢量层任意画。
+
+```p
+int64 dial = g.canvas(ui, body, "dial");     # 只占位
+g.set_size(ui, dial, 260, 260);
+
+while (g.alive(ui) == true) {
+    g.tick(ui);
+    g.begin(ui);
+    g.render(ui);                            # 先把控件树画完
+
+    int64 cx = g.x_of(ui, "dial") + g.w_of(ui, "dial") // 2;
+    int64 cy = g.y_of(ui, "dial") + g.h_of(ui, "dial") // 2;
+    g.stroke_path(ui, g.pth_arc_open(cx, cy, 90, -220, 20), 16, ui.c_accent);
+
+    g.end(ui);
+    g.pump(ui);
+}
+```
+
+绘制顺序就是“后画的盖住先画的”：自绘放在 `render` 之后，天然压在控件之上；
+想垫在控件之下，把它挪到 `render` 之前即可。
+
+几何用 `node_x` / `node_y` / `node_w` / `node_h`（按下标）或 `x_of` / `y_of` / `w_of` /
+`h_of`（按名字）取；自绘区域内的命中测试用 `hit_rect(ui, 名字, x, y)`。
+
+#### 抗锯齿与代价
+
+填充按一行 4 条子扫描线取样：每条子扫描线求交点、排序成区间，再把 4 条的区间合成
+覆盖率（0、0.25……1），最后用 `span_solid` / `span_grad_a` 按覆盖率与底图混合。
+边缘因此是平滑的，代价约为硬填充的 4 倍——一次实测：640×470 窗口里画一个 400 像素
+直径的圆、一颗渐变五角星并给星描边，含 X11 送屏约 9 ms 一帧；换成普通控件界面，
+每帧都在 1 ms 量级。
+
+#### 首版的边界
+
+- 文字走延迟绘制：一帧内先把形状贴上去，再逐条叠字，因此文字总在形状之上。
+- X11 侧只取 `XLookupString` 的单字节结果，**中文能显示、不能输入**；Win32 侧
+  `WM_CHAR` 给的是 UTF-16，要输入中文还需转码点。
+- 没有滚动条滑块、没有多行文本编辑、没有列表控件；`scroll` 只有滚轮。
+- 矢量层没有描边的端点/连接样式（圆头用 `fill_path` 补一个圆即可）、没有虚线、
+  没有路径裁剪、没有非零环绕规则；多条子路径各自独立填充，不互相挖洞。
+- 字号到基线的换算用固定比例（基线 = y + 字号，行高 ≈ 字号 × 1.4），保证两端一致，
+  代价是与系统字体的真实度量有轻微偏差。
+
+`examples/gui_hello.p` 是最小窗口，`examples/gui_form.p` 是表单（输入、勾选、
+提交校验、主题切换、拉伸重排），`examples/gui_shapes.p` 是矢量造型陈列（星、心、
+仪表弧、旋转方块、多边形、渐变胶囊），`examples/gui_gauge.p` 是自绘仪表盘
+（`canvas` + 自绘 + 按钮改读数）。`tests/gui/layout.p` 是布局算术、命中测试与事件分发
+的回归，`tests/gui/vector.p` 是路径扁平化、子路径断点、变换与渐变投影的回归。
+
+### stdlib/net.p —— TCP 套接字
+
+`net` 只搬字节：监听、接受、连接、收、发、关、设超时、看对端地址。
+每个动作一条 `RunC`，POSIX 与 WinSock 在同一个函数里用 `#ifdef _WIN32` 分叉，
+P 侧看不到差别。句柄是 `int64`，**0 表示失败**；收超时或对端关闭时 `recv` 返回空串。
+
+```p
+import net as n;
+
+int64 srv = n.listen(8090);
+while (true) {
+    int64 c = n.accept(srv, 500);        # 最多等 500ms，超时给 0
+    if (c == 0) { continue; }
+    n.send(c, "hello\n");
+    n.close(c);
+}
+```
+
+要让一个线程同时伺候很多连接，用 `poll` 一次问一批句柄谁可读（内部就是 `select`）：
+
+```p
+import net as n;
+
+int64 srv = n.listen(8090);
+int64 c = n.accept(srv, 500);            # 先有一条连接
+
+int64 list watch = [];
+watch[0] = srv;                          # 监听口也要盯
+watch[1] = c;                            # 已经接上的连接
+int64 k = n.poll(watch, 200);            # 最多等 200ms，返回可读的个数
+int64 i = 0;
+while (i < k) {
+    int64 fd = n.poll_at(i);             # 第 i 个可读句柄
+    i = i + 1;
+}
+```
+
+| 接口 | 作用 |
+|---|---|
+| `poll(fds, wait_ms)` | 等一批句柄可读，返回可读个数（结果暂存在运行时里） |
+| `poll_at(i)` | 上一次 `poll` 里第 `i` 个可读句柄 |
+| `poll_ready(fds, wait_ms)` | 上面的顺手版，直接给 `int64 list` |
+| `sleep(ms)` | 睡一会儿（`select` 等 0 个句柄，两端通用） |
+
+一次最多看 `FD_SETSIZE` 个句柄（Linux 1024，Windows 在 `net` 运行时里抬到 4096），
+多出来的这一轮不管；这也是单线程事件循环的并发上限。
+
+编译器按需开开关：程序里 `import net` / `http` 时，生成的 C 顶部会多一行
+`#define P_HAS_NET 1`，运行时据此带上 `<winsock2.h>` 或 `<sys/socket.h>` 一族；
+Windows 上链接时自动补 `-lws2_32`，Linux/macOS 不需要额外的库。
+`-std=c11` 会让 glibc 进入严格 ISO 模式、把 `addrinfo` 藏起来，所以这一段还补了
+`_POSIX_C_SOURCE=200809L` 与 `_DEFAULT_SOURCE`。
+
+### stdlib/http.p —— HTTP 服务端
+
+`http` 在 `net` 上搭 HTTP/1.1：解析请求行与头部、按 `Content-Length` 补请求体、
+拼响应（含 `Date` / `Content-Length` / `Connection: close`）、按扩展名给 MIME。
+**一个连接一个请求，响应后关闭**；单线程顺序处理，`accept` 带超时，超时就返回
+`ok = false` 让主循环继续转。
+
+```p
+import http as h;
+import net as n;
+
+int64 srv = h.listen(8099);
+while (true) {
+    Req r = h.accept(srv, 500);
+    if (r.ok == false) { continue; }
+    if (r.path == "/api/echo") {
+        h.send_json(r.fd, "{\"msg\": \"" + h.json_escape(h.param(r, "msg")) + "\"}");
+    } else {
+        h.not_found(r.fd);
+    }
+    n.close(r.fd);
+}
+```
+
+`Req` 的字段：`fd` `ssl` `ok` `method` `target` `path` `query` `version` `head` `body`。
+`ssl` 非 0 表示这条连接走 TLS（HTTP 明文时恒为 0），响应函数最后一个参数把句柄传回去即可
+——所有响应接口的 `ssl` 都在末尾且默认 0，所以原来的两参数调用一个字都不用改。
+
+`accept()` 内部是「先收字节、凑够再解析」，那套解析单独抽成了 `parse_buf(buf)` 与
+`complete(buf)`：事件循环里先自己攒字节，攒够了再交给它们，不用再碰 socket。
+收发字节则统一走 `q_recv` / `q_send`，明文与 TLS 在同一个函数里分叉。
+
+配套函数：
+
+| 用途 | 接口 |
+|---|---|
+| 头部 / 查询串 / 表单 | `header`（大小写不敏感）`param` `form` |
+| 响应 | `respond`（自定义状态码与类型）`send_html` `send_text` `send_json` `redirect` `not_found` `server_error` |
+| 静态文件 | `serve_file`（不存在则 404）`mime_of` |
+| 工具 | `url_decode` `query_get` `html_escape` `json_escape` `http_date` `now` `status_text` |
+
+`examples/serve.p` 是一个能跑的小站：首页 HTML、`/api/time`、`/api/echo`、
+POST 表单 `/hello`、`/static/style.css`、其余 404；端口默认 8099，可用第一个
+命令行参数覆盖。
+
+```sh
+./pcc -o serve examples/serve.p && ./serve 8099
+curl -s "http://127.0.0.1:8099/api/echo?msg=%E4%BD%A0%E5%A5%BD"
+# {"msg": "你好", "len": 6}
+```
+
+边界（都在 README 里写明，不藏）：
+
+- 只有 HTTP/1.1 的请求-响应，没有分块传输（`Transfer-Encoding`）、没有 Keep-Alive 复用。
+- 本模块只管明文 HTTP；要做 HTTPS 用 `stdlib/https.p`（同一个解析器，换一条加密通道）。
+- 请求体与响应体都按 UTF-8 文本处理，内嵌的 0 字节会被截断；传二进制要另开一条
+  `list` 版的发送原语。
+- `accept()` 是「一个连接收到底再走」：慢客户端会占住这一轮（超时 5 秒兜底）。
+  要并发就用 `net.poll` 自己写事件循环，`examples/serve_async.p` 是现成的样板：
+  收到一半的连接不耽误别人，延迟响应记一个到期时间回头再发，全程一个线程。
+- 没有 Cookie 解析、没有 multipart 文件上传、没有路由表（路由就是 `if/elif`）。
+
+### stdlib/tls.p —— TLS（客户端 + 服务端）
+
+`tls` 把一条 TCP 连接升级成 TLS：握手、SNI、证书链与主机名校验、收发、关闭。
+底层是 OpenSSL，P 侧只看到句柄（`int64`，0 表示失败）与 `tls.error()`。
+
+```p
+import stdio as io;
+import tls;
+
+int64 s = tls.open("example.com", 443);
+if (s == 0) {
+    io.print("握手失败：" + tls.error() + "\n");
+} else {
+    io.print(tls.version(s) + " " + tls.peer_subject(s) + "\n");   # TLSv1.3 /CN=example.com
+    tls.write(s, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    io.print(tls.read(s, 4096));
+    tls.close(s);        # 底层 socket 由它一并关掉
+}
+```
+
+| 接口 | 作用 |
+|---|---|
+| `open(host, port)` | 连上并握手，返回会话句柄（客户端） |
+| `read` / `write` / `close` | 收发字节、关会话（幂等），客户端与服务端共用 |
+| `version` / `peer_subject` | 协商出的协议版本、对端证书主体 |
+| `set_verify(0)` | 关掉证书校验（自签证书调试用，默认开） |
+| `ca_file(path)` | 指定 CA 包；不指定就按环境变量与常见路径找 |
+| `ca_loaded()` | 1 = 本进程装上了 CA（装不上握手会报 `unable to get local issuer certificate`） |
+| `error()` | 最近一次失败原因 |
+| `ctx_new(cert, key)` | 造服务端上下文（证书 + 私钥各一个 PEM 文件），0 = 失败 |
+| `accept(ctx, fd)` | 在已经 accept 出来的明文 socket 上做服务端握手，返回会话句柄 |
+| `ctx_free(ctx)` | 释放服务端上下文 |
+| `server_error()` | 服务端最近一次失败原因（证书读不进来、私钥不配对、握手中断） |
+
+服务端那段的样子（`stdlib/https.p` 里做的就是这个）：
+
+```p
+import tls;
+
+int64 ctx = tls.ctx_new("cert.pem", "key.pem");   # 一个站点造一次，长期复用
+int64 fd = 0;                                     # 一条已经 accept 出来的明文 socket
+int64 sess = tls.accept(ctx, fd);                 # 握手成功才拿到会话
+if (sess != 0) {
+    tls.write(sess, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+    tls.close(sess);                              # 底层 socket 一并关掉
+}
+tls.ctx_free(ctx);
+```
+
+**校验默认是开的**，而且是两层：证书链（`SSL_VERIFY_PEER`）加主机名
+（`SSL_set1_host`）。只验链不验名字等于没验，所以 `SSL_set1_host` 那行不能省。
+
+CA 的查找顺序：`ca_file()` 指定的路径 → `SSL_CERT_FILE` → `CURL_CA_BUNDLE` →
+OpenSSL 默认路径 → 常见位置（`/etc/ssl/certs/ca-certificates.crt`、
+`/etc/pki/tls/certs/ca-bundle.crt`、Windows 上 msys2 / Git for Windows 的
+`ca-bundle.crt`）。**显式 `ca_file` 读不进来会直接报错，不会悄悄退回系统证书** ——
+否则你以为在用自己的 CA，其实在校验别人的。
+
+编译器侧：`import tls` / `httpc` 时生成 `#define P_HAS_TLS 1`，链接时补
+`-lssl -lcrypto`（Windows 再加 `-lcrypt32`）。所以要用这两个模块，机器上得有
+OpenSSL 开发包：Debian/Ubuntu 是 `apt install libssl-dev`，msys2 是
+`pacman -S mingw-w64-x86_64-openssl`。
+
+### stdlib/https.p —— HTTPS 服务端
+
+`https` 把 `http` 的解析与 `tls` 的服务端拼在一起：`open()` 起站点、`wait()` 等一个
+完整请求（明文 accept → 握手 → 按 `Content-Length` 收正文）、`finish()` 收尾关连接。
+请求对象、路由、响应全都复用 `http.p` 那套 —— 只是每条响应要把它给的 `ssl` 句柄
+当作最后一个参数传回去。
+
+```p
+import stdio as io;
+import http as h;
+import https as hs;
+
+Site site = hs.open(8443, "cert.pem", "key.pem");
+if (site.fd == 0) { io.print("起不来：" + hs.error() + "\n"); }
+while (true) {
+    Req r = hs.wait(site, 500);
+    if (r.ok == false) { continue; }
+    if (r.path == "/") { h.send_html(r.fd, "<h1>你好，HTTPS</h1>", r.ssl); }
+    else { h.not_found(r.fd, r.ssl); }
+    hs.finish(r);                     # 加密连接必须显式关
+}
+```
+
+| 接口 | 作用 |
+|---|---|
+| `open(port, cert, key)` | 起站点，返回 `Site`（`fd` `ctx` `cert`；`fd == 0` 表示失败） |
+| `wait(site, wait_ms)` | 等一个完整请求，`ssl` 已填好 |
+| `finish(r)` | 关掉这条加密连接（响应发完之后必须调） |
+| `version(r)` | 这条连接协商出的协议版本，`"TLSv1.3"` 这样 |
+| `close(site)` / `error()` | 关站点 / 最近一次失败原因 |
+
+`examples/serve_tls.p` 是可运行的示例：默认 8443，用 `cert.pem` / `key.pem`，
+首页、`/api/time`、`/api/tls`（回显协商版本）、`/static/style.css`。
+
+```sh
+openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30 -nodes -subj "/CN=localhost"
+./pcc -o serve_tls examples/serve_tls.p && ./serve_tls 8443 cert.pem key.pem
+curl -k https://127.0.0.1:8443/api/tls
+# {"version": "TLSv1.3", "served": 1}
+```
+
+一处实现细节值得记：`http.p` 的收发口要在同一个函数里同时发明文和 TLS，可它又不能
+`import tls`（否则所有明文服务器都得链接 OpenSSL）。所以 `net` 运行时里放了一对
+`P_TLS_SEND` / `P_TLS_RECV` 宏：程序 `import tls` 时展开成真实实现，没 import 时展开成
+永远返回 -1 的桩。链接依赖只跟着「谁真的用了 TLS」走。
+
+### stdlib/httpc.p —— HTTP / HTTPS 客户端
+
+`httpc` 是客户端那一半：拼请求、读响应、跟跳转、解 chunked。协议判断只看 URL 前缀，
+`https://` 自动走 `tls`，`http://` 走明文。
+
+```p
+import stdio as io;
+import stdstr as ss;
+import httpc as hc;
+
+Resp r = hc.get("https://example.com/");
+if (r.ok == 1) {
+    io.print(ss.from_int(r.status) + " " + r.reason + "，类型 " + hc.header(r, "content-type") + "\n");
+    io.print(ss.sub(r.body, 0, 200) + "\n");
+} else {
+    io.print("失败：" + r.error + "\n");
+}
+
+Resp p = hc.post("https://httpbingo.org/post", "{\"a\": 1}", "application/json");
+io.print(p.body);
+```
+
+`Resp` 的字段：`ok` `status` `reason` `head` `body` `url`（跟随跳转后的最终地址）`error`。
+
+| 接口 | 作用 |
+|---|---|
+| `get` / `post` / `head` | 常用三件套，自动跟随跳转（最多 5 跳） |
+| `request(method, url, body, ctype)` | 只发一跳，不跟随 |
+| `follow(method, url, body, ctype, hop)` | 指定最多跟几跳 |
+| `header(r, name)` | 取响应头，大小写不敏感 |
+| `save(r, path)` | 把响应体写进文件，返回字节数 |
+| `parse_url` / `resolve` / `origin` | URL 拆分、相对地址转绝对、还原成 `scheme://host:port` |
+| `url_encode` / `url_decode` / `query` | 查询串转义与拼装 |
+
+跟随跳转的规矩按浏览器来：`303` 一律转 `GET` 并丢掉请求体；`301` / `302` 遇到 `POST`
+也转 `GET`；`307` / `308` 保留方法与请求体。`Location` 可以是绝对地址、`/path`、
+`//host/path` 或相对路径（`../a` 这种没处理，只做同目录拼接）。
+
+体怎么读：`Transfer-Encoding: chunked` 就一块块解；有 `Content-Length` 就读满那么多；
+都没有（HTTP/1.0 风格）就一直接到对端关闭。`HEAD` 与 `204` / `304` 直接把体当空。
+
+**`examples/crawler.p`** 是个能跑的爬虫：抓首页、抠标题、抠 `href`、同站链接入队、
+一页页往下走，只跟同主机、跳过 `#` / `mailto:` / `javascript:` / `data:`。
+
+```sh
+./pcc -o crawler examples/crawler.p
+./crawler https://example.com/ 3      # 起点 + 最多抓几页
+# [1] 200 https://example.com/
+#      标题：Example Domain
+#      体积：577 字节，类型 text/html; charset=utf-8
+```
+
+**`examples/serve_async.p`** 是并发那一课：监听口和所有连接一起交给 `net.poll`,
+一个线程、一个 `while` 循环，慢请求只占着它自己那条连接（`/slow?ms=800` 记一个到期
+时间回头再发，不 `sleep` 阻塞循环）。`/stats` 能看到开过多少连接、服务过多少请求、
+此刻还挂着几条。
+
+```sh
+./pcc -o serve_async examples/serve_async.p && ./serve_async 8100
+for i in 1 2 3 4 5 6; do curl -s "http://127.0.0.1:8100/slow?ms=400" & done; wait   # 6 条约 0.5 秒一起回
+```
+
+**`examples/rawsock.p`** 演示最底下那一层：只用 `net` 的 connect / send / recv，
+自己拼协议。默认查 WHOIS（43 端口），换个参数就能手写 HTTP 请求看原始字节。
+
+```sh
+./rawsock                              # whois.iana.org:43 查 example.com
+./rawsock http example.com /            # 手写 GET，看服务器原样回的字节
+```
+
+边界（同样写清楚）：
+
+- 无 HTTP/2、无 `Expect: 100-continue` 之外的协商（1xx 只做跳过）、无 Keep-Alive 复用
+  —— 一次请求一条连接。
+- 没有自动 Cookie 罐（不会帮你存、不会自动回填）；登录态用自定义头自己带：
+  `hc.get(url, hc.hdr("Cookie", "sid=abc"))`，见下面「自定义请求头」。
+- 不发 `Accept-Encoding: gzip`，服务器不会压，也就不需要解压；反过来，服务器硬发压缩体
+  会读成乱码（有 `content-encoding` 时 `header()` 能看出来）。
+- 不做 `HTTP_PROXY` / `HTTPS_PROXY` 代理；沙箱里那种透明代理靠系统层拦，不走这里。
+- 请求体与响应体按文本处理，内嵌 0 字节会截断；下载二进制要另做字节版。
+- 同步阻塞：一个请求一个连接，没有连接池，也没有超时重试（超时 15 秒兜底）。
+
+#### 自定义请求头
+
+`request` / `follow` / `get` / `post` / `head` 的最后一个参数是**原样的头部文本**，
+用 `hdr(名字, 值)` 拼最省事（一行一个 `\r\n`，重复的名字会原样发出去）：
+
+```p
+import httpc as hc;
+
+str extra = hc.hdr("Cookie", "sid=abc; theme=dark")
+    + hc.hdr("Authorization", "Bearer token123")
+    + hc.hdr("X-Extra", "hi");
+
+Resp r = hc.get("https://httpbingo.org/headers", extra);
+Resp p = hc.post("https://httpbingo.org/post", "a=1", "application/x-www-form-urlencoded", extra);
+```
+
+跟着跳转时这些头默认一起带过去，**但跨主机（或 http↔https 换协议）会先摘掉
+`Authorization` / `Cookie` / `Proxy-Authorization`**，其余头照传。这条规则不用记，
+`strip_credentials(extra)` 就是它本身，也可以单独调用。
+
+| 接口 | 作用 |
+|---|---|
+| `hdr(name, value)` | 拼一行请求头 |
+| `request/ follow / get / post / head` 的尾参 | 自定义头文本（默认空） |
+| `strip_credentials(extra)` | 摘掉凭据类的头 |
 
 ### 修改标准库无需改动编译器
 
@@ -1358,7 +1881,13 @@ pcc/
 │   ├── stdhash.p      哈希：FNV-1a / djb2 / CRC32 / mix32
 │   ├── stdbase.p      进制转换：2..36 进制，双向
 │   ├── stdtest.p      断言与小结
-│   └── mem.p          内存：GC 开关、阈值、手动 free
+│   ├── mem.p          内存：GC 开关、阈值、手动 free
+│   ├── gui.p          图形界面：Win32 / X11 双后端 + 控件树 + 布局 + 主题 + 事件
+│   ├── net.p          TCP 套接字：POSIX / WinSock 双后端
+│   ├── http.p         HTTP/1.1 服务端：解析、响应、静态文件、MIME
+│   ├── tls.p          TLS 客户端 + 服务端：OpenSSL、SNI、证书链 + 主机名校验
+│   ├── https.p        HTTPS 服务端：http 的解析 + tls 的加密
+│   └── httpc.p        HTTP / HTTPS 客户端：跳转、chunked、URL 处理
 ├── examples/
 │   ├── demo.p         规范里所有特性
 │   ├── spec_sample.p  原始示例（按严格语法改了三处）
@@ -1369,11 +1898,23 @@ pcc/
 │   ├── define.p       常量：define 的用法和限制
 │   ├── fileio.p       文件：读、写、追加、字节
 │   ├── libs.p         标准库接口逐个调用
+│   ├── gui_hello.p    最小窗口：开窗、放几个控件、按钮关窗
+│   ├── gui_form.p     表单：输入、勾选、提交校验、主题切换、拉伸重排
+│   ├── gui_shapes.p   矢量造型：星、心、弧、旋转方块、多边形、渐变胶囊
+│   ├── gui_gauge.p    自绘控件：canvas + 仪表盘 + 按钮改读数
+│   ├── serve.p        网站后端：首页 / JSON 接口 / 表单 / 静态文件 / 404
+│   ├── crawler.p      爬虫：抓页面、抠标题与链接、同站 BFS
+│   ├── rawsock.p      裸套接字：WHOIS / 手写 HTTP，只用 net 那一层
+│   ├── serve_tls.p    HTTPS 站点：证书 + 路由 + 加密响应
+│   ├── serve_async.p  单线程 select 事件循环：并发、延迟响应、连接统计
 │   ├── types.p        类型宽度、溢出、unsigned 修饰
 │   ├── hello.p  fib.p  prime.p  sort_in_p.p
 └── tests/
     ├── run.sh
     ├── cases/         *.p + *.expected   正例
+    ├── gui/           layout.p 布局/命中/事件回归；vector.p 路径与变换回归
+    ├── net/           parse.p + expected  HTTP 解析回归（不建连接）
+    ├── httpc/         url.p URL 处理回归；live.p P 客户端打 P 服务端
     └── errors/        *.p + *.err         反例（必须编译失败）
 ```
 
@@ -1561,5 +2102,7 @@ cc -O2 -o pccp2 x.c -lm            #   编出来就是第 2 代
 - `dict` 的键只能是 `str` 或数字；无 `for` / `in`，遍历须通过 `dd.keys()` 取得 list 后按下标访问
 - `dict` 的值类型仅在编译期检查，经裸 `dict` 形参传入错误类型时运行时不予拦截
 - GC 为保守式标记-清除，可能在栈上误判而多保留少量对象（不会误释放）
+- 网络只有 TCP 与 HTTP/1.1 的最小实现：服务端无 TLS、无 Keep-Alive 复用、单线程顺序处理连接；
+  客户端有 TLS（OpenSSL）、能解 chunked，但无 HTTP/2、无 Cookie 罐、无压缩解码、不读代理环境变量
 - 不做优化，优化交由后端 C 编译器完成
 - 下标越界与除零不再 `exit(70)`，改为抛出 `Exception`；仅在全程未被捕获时输出一行日志并退出

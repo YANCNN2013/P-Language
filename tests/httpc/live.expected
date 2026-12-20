@@ -1,0 +1,5 @@
+get=1 200 {"msg": "你好", "len": 6}
+get_type=application/json; charset=utf-8
+post=1 200 <meta charset=utf-8><h1>你好，风掠！</h1>
+miss=404
+head=200 body_len=0 len_hdr=394

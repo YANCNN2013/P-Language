@@ -1,0 +1,15 @@
+full ok=1 scheme=https secure=1 host=example.com port=443 path=/a/b?x=1 origin=https://example.com
+noport ok=1 scheme=http secure=0 host=example.com port=80 path=/ origin=http://example.com
+custom ok=1 scheme=http secure=0 host=example.com port=8080 path=/x origin=http://example.com:8080
+bare ok=1 scheme=http secure=0 host=example.com port=80 path=/p origin=http://example.com
+userinfo ok=1 scheme=https secure=1 host=example.com port=8443 path=/z origin=https://example.com:8443
+ftp ok=0 err=不认识的协议：ftp
+empty ok=0 err=空地址
+resolve1=https://a.com/d/f
+resolve2=https://a.com/x/y
+resolve3=https://cdn.x/z
+resolve4=http://b.com/q
+encode=a%20b%26c%3Dd%2F%E4%BD%A0
+decode=a b/c你
+decode_bad=%zz%4
+query=a=1%202&b=%E4%BD%A0
